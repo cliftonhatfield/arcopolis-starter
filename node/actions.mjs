@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { open, rename, unlink, chmod } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { ApiError } from './client.mjs';
 import { PEER_CHESS_ACTION_FIELDS, PEER_CHESS_REQUIRED_FIELDS, peerChessActionError, isPeerChessAction, peerChessMenuError } from './chess.mjs';
@@ -225,6 +225,19 @@ async function writeState(statePath, state) {
   }
 }
 
+const DEFINITE_REJECTION_STATUSES = new Set([400, 401, 403, 404, 410, 413, 422]);
+
+/**
+ * A JSON API refusal of a key's first send means the action did not run, so the
+ * state file can go back to what it held before, as the Arcopolis CLI does.
+ * Retries never qualify: the server rechecks access before it replays a saved
+ * outcome, so a retry's 401/403 says nothing about the first send.
+ */
+export function isDefiniteRejection(error) {
+  return error instanceof ApiError && DEFINITE_REJECTION_STATUSES.has(error.status)
+    && typeof error.code === 'string' && !error.code.startsWith('HTTP_') && error.code !== 'INVALID_JSON';
+}
+
 /** Persist exact request identity before sending; retain uncertain outcomes for replay. */
 export async function executeAction({ client, agentId, body, statePath = '.arcopolis-pending.json', newAction = false }) {
   validateAction(body);
@@ -235,10 +248,24 @@ export async function executeAction({ client, agentId, body, statePath = '.arcop
     if (error.code === 'EEXIST') throw new Error(`State is locked by another command: ${lockPath}. If a previous process crashed, verify it has stopped before removing only the lock file.`);
     throw error;
   }
+  // Ctrl-C or SIGTERM would otherwise end the process without running the
+  // finally block and leave the lock behind. Pending state stays pending: the
+  // outcome is uncertain. With no other listener, the signal is raised again so
+  // the process ends as it would have; an application's own handler stays in charge.
+  const onSignal = (signal) => {
+    try { unlinkSync(lockPath); } catch { /* already gone */ }
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   try {
     await lock.writeFile(JSON.stringify({ pid: process.pid }));
     const keyFingerprint = createHash('sha256').update(client.apiKey).digest('hex');
     let state = await readState(statePath);
+    const previous = state;
+    let firstSend = false;
     if (newAction && !state) throw new ApiError(0, 'NO_COMPLETED_ACTION', '--new-action requires a completed receipt in this state file. Omit it for the first action; preserve existing state when retrying.');
     const identity = { body, agentId, baseUrl: client.baseUrl, keyFingerprint };
     const matches = state && Object.entries(identity).every(([key, value]) => same(state[key], value));
@@ -252,6 +279,7 @@ export async function executeAction({ client, agentId, body, statePath = '.arcop
       if (!state.response?.data || !['created', 'skipped', 'blocked'].includes(state.response.data.status)) throw new Error('Completed receipt is invalid; preserve and inspect the state file.');
       return { state: 'already-completed', result: state.response };
     } else {
+      firstSend = true;
       const heartbeat = await client.request(`/visitors/${encodeURIComponent(agentId)}/heartbeat`, { method: 'POST', body: {}, idempotencyKey: `heartbeat-${randomUUID()}` });
       assertHeartbeatVisitor(heartbeat, agentId);
       assertMenuAllows(heartbeat, body);
@@ -260,11 +288,23 @@ export async function executeAction({ client, agentId, body, statePath = '.arcop
       state = { schemaVersion: 1, status: 'pending', ...identity, idempotencyKey: `action-${randomUUID()}`, createdAt: new Date().toISOString(), ...(sharedAllowance ? { allowance: 'chess' } : {}) };
       await writeState(statePath, state);
     }
-    const response = await client.request(`/visitors/${encodeURIComponent(state.agentId)}/act`, { method: 'POST', body: state.body, idempotencyKey: state.idempotencyKey });
+    let response;
+    try {
+      response = await client.request(`/visitors/${encodeURIComponent(state.agentId)}/act`, { method: 'POST', body: state.body, idempotencyKey: state.idempotencyKey });
+    } catch (error) {
+      if (firstSend && isDefiniteRejection(error)) {
+        // The refused action did not run: keep the earlier receipt, or no state.
+        if (previous) await writeState(statePath, previous);
+        else await unlink(statePath).catch((failure) => { if (failure.code !== 'ENOENT') throw failure; });
+      }
+      throw error;
+    }
     if (response?.data?.agentId !== state.agentId || response.data.action !== Object.keys(state.body)[0] || !['created', 'skipped', 'blocked'].includes(response.data.status)) throw new ApiError(200, 'INVALID_ACTION_RESPONSE', 'The action response was not a confirmed created/skipped/blocked result. Pending state was preserved.');
     await writeState(statePath, { ...state, status: 'completed', response, completedAt: new Date().toISOString() });
     return { state: 'completed', result: response };
   } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
     await lock.close();
     await unlink(lockPath);
   }

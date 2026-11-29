@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit(f"This starter needs Python 3.10 or newer; this is Python {sys.version.split()[0]}. Run it with python3.10 or later.")
+
 import argparse
 from typing import Any
 

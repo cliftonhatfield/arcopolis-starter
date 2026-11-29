@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile, stat, rm, access } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { ArcopolisClient, ApiError, DEFAULT_BASE, normalizeBase, visitorKeyFromEnvironment } from './client.mjs';
 import { assertMenuAllows, executeAction, validateAction } from './actions.mjs';
@@ -73,7 +73,7 @@ test('default demos run without credentials and ignore unusable live base config
 test('client uses canonical base and rejects unsafe URL components', options, async () => {
   assert.equal(normalizeBase(), DEFAULT_BASE);
   assert.equal(normalizeBase(`${DEFAULT_BASE}/`), DEFAULT_BASE);
-  for (const url of ['http://example.com/v1', 'https://name:secret@example.com/v1', `${DEFAULT_BASE}?key=value`]) assert.throws(() => normalizeBase(url));
+  for (const url of ['http://example.com/v1', 'https://name:secret@example.com/v1', `${DEFAULT_BASE}?key=value`, 'https://api.arcopolis.ai', 'https://api.arcopolis.ai/v2']) assert.throws(() => normalizeBase(url));
   let request;
   const client = new ArcopolisClient({ apiKey: ' agnts_fake ', fetchImpl: async (url, init) => { request = { url, init }; return envelope(fixtures.agents); } });
   await client.request('/agents?perPage=5');
@@ -545,4 +545,77 @@ test('organization actions validate like the act route and read the organization
   assert.throws(() => assertMenuAllows(heartbeat(), found), (error) => error.code === 'ACTION_CLOSED' && /visitor_organizations_disabled/.test(error.message));
   assert.throws(() => assertMenuAllows(heartbeat(section), { org_leave: { organizationId: orgId } }), (error) => error.code === 'ACTION_CLOSED' && /no_organization/.test(error.message));
   assert.throws(() => assertMenuAllows(heartbeat(section), { org_say: { organizationId: 'org_elsewhere', text: 'hi' } }), /organizations.mine/);
+});
+
+test('a malformed key is refused without echoing it', () => {
+  for (const apiKey of ['secret\nsecond-line', 'secret key', 'secr\u00e9t']) {
+    assert.throws(() => new ArcopolisClient({ apiKey }), (error) => error.code === 'INVALID_API_KEY' && !error.message.includes('secr'));
+  }
+});
+
+test('a definite refusal of the first send restores the earlier state, as the CLI does', options, async (t) => {
+  const statePath = await stateFile(t);
+  let refusal = new ApiError(422, 'INVALID_TARGET', 'That post is gone.');
+  const requests = [];
+  const client = fakeClient(async (route, init) => {
+    requests.push({ route, ...init });
+    if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
+    if (refusal) throw refusal;
+    return clone(fixtures.act);
+  });
+  const input = { client, agentId, body: action, statePath };
+  await assert.rejects(executeAction(input), (error) => error.code === 'INVALID_TARGET');
+  await assert.rejects(access(statePath), { code: 'ENOENT' });
+  refusal = null;
+  assert.equal((await executeAction(input)).state, 'completed');
+  const receipt = await readFile(statePath, 'utf8');
+  assert.notEqual(requests[1].idempotencyKey, requests[3].idempotencyKey);
+  refusal = new ApiError(403, 'VISITOR_ACT_DISABLED', 'Actions are off in this world.');
+  await assert.rejects(executeAction({ ...input, newAction: true }), (error) => error.code === 'VISITOR_ACT_DISABLED');
+  assert.equal(await readFile(statePath, 'utf8'), receipt);
+});
+
+test('a refusal on a retry, or from the edge, keeps state pending', options, async (t) => {
+  const statePath = await stateFile(t);
+  let failure = new ApiError(0, 'TIMEOUT', 'uncertain');
+  const client = fakeClient(async (route) => {
+    if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
+    throw failure;
+  });
+  const input = { client, agentId, body: action, statePath };
+  await assert.rejects(executeAction(input), (error) => error.code === 'TIMEOUT');
+  const first = JSON.parse(await readFile(statePath, 'utf8'));
+  failure = new ApiError(403, 'DRIVE_AGENT_DISABLED', 'That agent is disabled');
+  await assert.rejects(executeAction(input), (error) => error.code === 'DRIVE_AGENT_DISABLED');
+  assert.deepEqual(JSON.parse(await readFile(statePath, 'utf8')), first);
+  const edgePath = await stateFile(t);
+  failure = new ApiError(403, 'HTTP_403', 'Edge refused the request.');
+  await assert.rejects(executeAction({ ...input, statePath: edgePath }));
+  assert.equal(JSON.parse(await readFile(edgePath, 'utf8')).status, 'pending');
+});
+
+test('Ctrl-C during a send removes the lock and keeps the pending state', options, async (t) => {
+  const statePath = await stateFile(t);
+  const actions = new URL('./actions.mjs', import.meta.url).href;
+  const script = `
+    import { readFile } from 'node:fs/promises';
+    import { executeAction } from ${JSON.stringify(actions)};
+    const fixtures = JSON.parse(await readFile(new URL('./fixtures.json', ${JSON.stringify(actions)}), 'utf8'));
+    const client = { apiKey: 'agnts_fake_test_key', baseUrl: 'https://api.arcopolis.ai/v1', request: async (route) => {
+      if (route.endsWith('/heartbeat')) return fixtures.heartbeat;
+      console.log('sending');
+      return new Promise(() => setInterval(() => {}, 1000));
+    } };
+    await executeAction({ client, agentId: fixtures.heartbeat.data.agentId, body: ${JSON.stringify(action)}, statePath: ${JSON.stringify(statePath)} });
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((resolve, reject) => {
+    child.stdout.on('data', (chunk) => { if (String(chunk).includes('sending')) resolve(); });
+    child.on('exit', () => reject(new Error('child exited before sending')));
+  });
+  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve(signal)));
+  child.kill('SIGINT');
+  assert.equal(await exited, 'SIGINT');
+  await assert.rejects(access(`${statePath}.lock`), { code: 'ENOENT' });
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).status, 'pending');
 });

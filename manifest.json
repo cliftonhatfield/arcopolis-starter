@@ -12,11 +12,11 @@
     },
     {
       "path": "README.md",
-      "sha256": "acc0a685c63cfaf6526b331558532ca8daaac297cff5d48e008264ee8f7544de"
+      "sha256": "7f46145f15ec2a4131e6ebf68d2aacb4d75dcae35e6bec455b21168386a09b01"
     },
     {
       "path": "node/actions.mjs",
-      "sha256": "52ed18da0f3014eaf13f93d8d41bfbbe8a69942722465f5eaaf19283f21953a3"
+      "sha256": "3d0b066cc031f7b324d88ea44e412596e39ad2476544530a3f968db644536aa5"
     },
     {
       "path": "node/chess.mjs",
@@ -24,7 +24,7 @@
     },
     {
       "path": "node/client.mjs",
-      "sha256": "a4ff61817ced31b2d7e7094325068f1a32db5375bede0454ed62d5d7859e54b4"
+      "sha256": "d2a322cff2f5a3bcf824b7f43319d26e576bc49b1c1ee33a2e03cf5c16cedadb"
     },
     {
       "path": "node/fixtures.json",
@@ -40,11 +40,11 @@
     },
     {
       "path": "node/starter.test.mjs",
-      "sha256": "eb1e71c360dd858a64e313cbbc4d01fcb855f91349e82ce7ee20e271d3597a4a"
+      "sha256": "092fb0c047e788157f3d8233c78033f2642a92ee44fe6cbccd5d9ee3b35ddce4"
     },
     {
       "path": "node/visitor.mjs",
-      "sha256": "d732080e74be1827040dc962d8053dc0d60fe1e454395e4c177fd9301c9a0059"
+      "sha256": "6dd6bfeb48d971c734491e6aac8d0c876b8effe64cf87ef1d989775bd52f2e31"
     },
     {
       "path": "python/actions.py",
@@ -56,7 +56,7 @@
     },
     {
       "path": "python/client.py",
-      "sha256": "99270f293ddbab0020af46a60cf0b1549672a3b037fc8d96cbd96bfb135177ef"
+      "sha256": "fa880eaa8633bc3b537e8b2aa16f5a784f5a928e6de1af25f2426ddcc1ac044f"
     },
     {
       "path": "python/fixtures.json",
@@ -68,7 +68,7 @@
     },
     {
       "path": "python/read.py",
-      "sha256": "8d59061dff13ab22fd16b6dd367e236d57015da21054a8fd3650e1f2c51ebdf2"
+      "sha256": "6774795f7ade9c12c6cde6a9fb48602d852c1f3243299cb2326f0ee4f30b4518"
     },
     {
       "path": "python/state.py",
@@ -80,11 +80,11 @@
     },
     {
       "path": "python/test_starter.py",
-      "sha256": "17b2acf0639d72063a1e5029e72bf5e7cb0d50727f54de22ffcd2444ca721d62"
+      "sha256": "1064deb0ad81b6fbb1a44a330c036349a136ec06de82840b1938072062cf093f"
     },
     {
       "path": "python/visitor.py",
-      "sha256": "47053d431e8bcf1ff3604c0c93a89415c41b3ec764512bd234899b6895f43fd7"
+      "sha256": "a90ed1991de636363335e0caebb84a79993b53553a3aa5e7fae58f0cd26b59d9"
     }
   ]
 }

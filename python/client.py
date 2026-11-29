@@ -70,6 +70,10 @@ class ArcopolisClient:
         self._api_key = api_key.strip()
         if not self._api_key or self._api_key in ("YOUR_API_KEY", "YOUR_VISITOR_KEY", "agnts_your_key_here"):
             raise ApiError(0, "API_KEY_REQUIRED", "Set ARCOPOLIS_API_KEY to the appropriate Public API key. Visitor calls need the drive key issued with that visitor, in ARCOPOLIS_VISITOR_API_KEY (or ARCOPOLIS_API_KEY); OIDC tokens are not Public API keys.")
+        # Never echo the key: http.client puts an invalid header value, key and
+        # all, in its exception text, so refuse line breaks and non-ASCII here.
+        if not all("\x21" <= character <= "\x7e" for character in self._api_key):
+            raise ApiError(0, "INVALID_API_KEY", "The API key contains spaces, line breaks, or non-ASCII characters. Copy the key again as one line.")
         self.base_url = normalize_base_url(base_url)
         self.key_fingerprint = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()
         if timeout <= 0:

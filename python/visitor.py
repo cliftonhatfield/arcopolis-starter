@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit(f"This starter needs Python 3.10 or newer; this is Python {sys.version.split()[0]}. Run it with python3.10 or later.")
+
 import argparse
 from datetime import datetime, timezone
 import os
@@ -42,6 +47,20 @@ def confirm_receipt(payload: dict[str, Any], agent_id: str, kind: str) -> None:
         raise ApiError(0, "UNCONFIRMED_ACTION_RESPONSE", "The response did not confirm this action. Pending state is preserved; retry only with the identical command and state file.")
 
 
+DEFINITE_REJECTION_STATUSES = (400, 401, 403, 404, 410, 413, 422)
+
+
+def is_definite_rejection(error: ApiError) -> bool:
+    """A JSON API refusal of a key's first send means the action did not run,
+    so the state file can go back to what it held before, as the Arcopolis CLI does.
+
+    Retries never qualify: the server rechecks access before it replays a saved
+    outcome, so a retry's 401 or 403 says nothing about the first send.
+    """
+    return (error.status in DEFINITE_REJECTION_STATUSES and not error.code.startswith("HTTP_")
+            and error.code not in ("INVALID_RESPONSE", "RESPONSE_TOO_LARGE"))
+
+
 def execute_action(client: ArcopolisClient, agent_id: str, body: dict[str, Any],
                    state_path: Path, new_action: bool, journal: bool) -> dict[str, Any]:
     """Reuse pending requests; a successful receipt closes the saved action."""
@@ -73,7 +92,9 @@ def execute_action(client: ArcopolisClient, agent_id: str, body: dict[str, Any],
             raise ApiError(0, "NO_COMPLETED_ACTION", "--new-action requires a completed receipt in this state file. Omit it for the first action.")
 
         result: dict[str, Any] = {"mode": "live", "replayedFromState": False}
-        if not state or state["status"] == "completed":
+        previous = state
+        first_send = not state or state["status"] == "completed"
+        if first_send:
             observed = heartbeat(client, agent_id)
             result["heartbeat"] = observed
             allowed, reason = action_availability(observed["data"], kind, body)
@@ -88,8 +109,17 @@ def execute_action(client: ArcopolisClient, agent_id: str, body: dict[str, Any],
             write_state(state_path, state)
         # Pending retries intentionally skip a new heartbeat and menu check:
         # replaying the original action is safe even if the menu has since closed.
-        receipt = client.request("POST", f"/visitors/{quote(agent_id, safe='')}/act",
-                                 state["body"], state["idempotencyKey"])
+        try:
+            receipt = client.request("POST", f"/visitors/{quote(agent_id, safe='')}/act",
+                                     state["body"], state["idempotencyKey"])
+        except ApiError as error:
+            if first_send and is_definite_rejection(error):
+                # The refused action did not run: keep the earlier receipt, or no state.
+                if previous:
+                    write_state(state_path, previous)
+                else:
+                    state_path.unlink(missing_ok=True)
+            raise
         confirm_receipt(receipt, agent_id, kind)
         state = {**state, "status": "completed", "response": receipt,
                  "completedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}

@@ -23,8 +23,9 @@ export function visitorKeyFromEnvironment(env = process.env) {
 export function normalizeBase(value = DEFAULT_BASE) {
   const url = new URL(value);
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.username || url.password || url.search || url.hash) {
-    throw new Error('ARCOPOLIS_API_BASE must be an HTTPS API URL (HTTP is allowed only on localhost), without credentials, query, or fragment.');
+  if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.username || url.password || url.search || url.hash
+    || !url.pathname.replace(/\/+$/, '').endsWith('/v1')) {
+    throw new Error('ARCOPOLIS_API_BASE must be an HTTPS API URL ending in /v1 (HTTP is allowed only on localhost), without credentials, query, or fragment.');
   }
   return url.href.replace(/\/+$/, '');
 }
@@ -40,6 +41,9 @@ function retrySeconds(value) {
 export class ArcopolisClient {
   constructor({ apiKey, baseUrl = DEFAULT_BASE, timeoutMs = 15_000, fetchImpl = fetch }) {
     if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Set ARCOPOLIS_API_KEY for --live. Demo mode needs no key.');
+    // Never echo the key: a pasted value with a line break or a non-ASCII
+    // character is refused here, before any header is built.
+    if (!/^[\x21-\x7e]+$/.test(apiKey.trim())) throw new ApiError(0, 'INVALID_API_KEY', 'The API key contains spaces, line breaks, or non-ASCII characters. Copy the key again as one line.');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('timeoutMs must be positive.');
     this.apiKey = apiKey.trim();
     this.baseUrl = normalizeBase(baseUrl);

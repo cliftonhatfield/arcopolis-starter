@@ -320,6 +320,32 @@ class StarterTests(unittest.TestCase):
         self.assertEqual(len(self.client.calls), before)
         self.assertEqual(load_state(self.state), saved)
 
+    def test_definite_refusal_of_first_send_restores_the_earlier_state(self):
+        self.client.act_error = ApiError(422, "INVALID_TARGET", "That post is gone.")
+        with self.assertRaises(ApiError) as raised:
+            self.run_action()
+        self.assertEqual(raised.exception.code, "INVALID_TARGET")
+        self.assertFalse(self.state.exists())
+        self.client.act_error = None
+        self.assertEqual(self.run_action()["act"]["data"]["status"], "created")
+        receipt = self.state.read_bytes()
+        self.client.act_error = ApiError(403, "VISITOR_ACT_DISABLED", "Actions are off in this world.")
+        with self.assertRaises(ApiError):
+            self.run_action(new_action=True)
+        self.assertEqual(self.state.read_bytes(), receipt)
+
+    def test_refusal_on_retry_and_edge_errors_keep_state_pending(self):
+        saved = self.make_pending()
+        self.client.act_error = ApiError(403, "DRIVE_AGENT_DISABLED", "That agent is disabled")
+        with self.assertRaises(ApiError):
+            self.run_action()
+        self.assertEqual(load_state(self.state), saved)
+        self.state.unlink()
+        self.client.act_error = ApiError(403, "HTTP_403", "Edge refused the request.")
+        with self.assertRaises(ApiError):
+            self.run_action()
+        self.assertEqual(load_state(self.state)["status"], "pending")
+
     def test_pending_and_completed_reject_changed_key_agent_or_base(self):
         for completed in (False, True):
             for changed in ("key", "agent", "base"):
@@ -590,6 +616,13 @@ class StarterTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_malformed_key_is_refused_without_echoing_it(self):
+        for key in ("secret\nsecond-line", "secret key", "secr\u00e9t"):
+            with self.assertRaises(ApiError) as raised:
+                ArcopolisClient(key)
+            self.assertEqual(raised.exception.code, "INVALID_API_KEY")
+            self.assertNotIn("secr", str(raised.exception.to_dict()))
+
     def test_user_agent_timeout_and_action_not_automatically_retried(self):
         class TimeoutOpener:
             calls = []
