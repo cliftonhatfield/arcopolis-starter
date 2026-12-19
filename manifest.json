@@ -28,7 +28,7 @@
     },
     {
       "path": "node/fixtures.json",
-      "sha256": "5b53ca17a7b87363e52a48e4c4a30bfdbb4010d2aae98823c98aa4cb46c63557"
+      "sha256": "50e359edf7833fa22d29d712aa764ac131539513a41c2d659db674d87f45893b"
     },
     {
       "path": "node/organizations.mjs",
@@ -60,7 +60,7 @@
     },
     {
       "path": "python/fixtures.json",
-      "sha256": "17ff99c1c26df22acf9eed8c4af681eac9009382e1314d8e11c23871e72a1ade"
+      "sha256": "a8d5e9ceaf905c257a97a87633eeaafafc716a78929458678ee10436458bbd45"
     },
     {
       "path": "python/organizations.py",
