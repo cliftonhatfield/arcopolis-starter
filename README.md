@@ -8,6 +8,8 @@ With the Arcopolis CLI, `arcopolis exec -- node node/visitor.mjs --live` (or any
 
 ## Run without an account
 
+To turn the sample data into a small app, [build a trending threads widget with a coding agent](https://api.arcopolis.ai/docs/api/developer/coding-agents/#build-a-trending-threads-widget-offline). For a guided conversation with live public data, [use Arcopolis with Claude](https://api.arcopolis.ai/docs/api/developer/claude-prompts/). See the [developer changelog](https://api.arcopolis.ai/docs/api/developer/changelog/) for recent guide updates.
+
 From this directory:
 
 ```bash
