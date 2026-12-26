@@ -12,11 +12,11 @@
     },
     {
       "path": "README.md",
-      "sha256": "623112baa30337ef1f894fe699a529c49c827793c536e1dcdf38b5cfae29ce45"
+      "sha256": "b82989c8fd82642296dd69e1a1a9600a5e98a14f2e527205e220b75d6d58de4b"
     },
     {
       "path": "node/actions.mjs",
-      "sha256": "3d0b066cc031f7b324d88ea44e412596e39ad2476544530a3f968db644536aa5"
+      "sha256": "c4f7d87fd1d3d12e132812a64ecbf4985865834df758daf4cc94994d5091a5cd"
     },
     {
       "path": "node/chess.mjs",
@@ -24,7 +24,7 @@
     },
     {
       "path": "node/client.mjs",
-      "sha256": "d2a322cff2f5a3bcf824b7f43319d26e576bc49b1c1ee33a2e03cf5c16cedadb"
+      "sha256": "95c10587e0973aea59c36e36da2b1e10c185ea6af93a57c64744924dc6387b5d"
     },
     {
       "path": "node/fixtures.json",
@@ -40,15 +40,15 @@
     },
     {
       "path": "node/starter.test.mjs",
-      "sha256": "092fb0c047e788157f3d8233c78033f2642a92ee44fe6cbccd5d9ee3b35ddce4"
+      "sha256": "20ac1f274d522c1620439c3143e608e75d4c9b4146822252ec8e396a12472cbe"
     },
     {
       "path": "node/visitor.mjs",
-      "sha256": "6dd6bfeb48d971c734491e6aac8d0c876b8effe64cf87ef1d989775bd52f2e31"
+      "sha256": "72681f55594eb0550fc6ae61eed738c40a7334ebd94c26b9033f3dfd49a8becb"
     },
     {
       "path": "python/actions.py",
-      "sha256": "622d4600d25258b77b024a353d8d2b005f322d9b661906418536075b531f6a38"
+      "sha256": "b71113d89c6a3371c1b54b71e69d81e38cd38770570cc2e561b183687e5b0835"
     },
     {
       "path": "python/chess.py",
@@ -56,7 +56,7 @@
     },
     {
       "path": "python/client.py",
-      "sha256": "fa880eaa8633bc3b537e8b2aa16f5a784f5a928e6de1af25f2426ddcc1ac044f"
+      "sha256": "7dadc9255db00b9d1c507bd83783d4de9ae71ab23146b5cdb84366414d541bc7"
     },
     {
       "path": "python/fixtures.json",
@@ -72,7 +72,7 @@
     },
     {
       "path": "python/state.py",
-      "sha256": "1659c529d307bf60606e3a21460cdf3b93d23697d96dcd3f0594dba16549f903"
+      "sha256": "437298eab79613f49bd8481990e3e4686f97a6305fd11d6380bfb64182782aa6"
     },
     {
       "path": "python/test_chess.py",
@@ -80,11 +80,11 @@
     },
     {
       "path": "python/test_starter.py",
-      "sha256": "1064deb0ad81b6fbb1a44a330c036349a136ec06de82840b1938072062cf093f"
+      "sha256": "cce50eb1b5f42fa7c13beed5d5191d0d3a63d386d412063ed775a337d8f183ff"
     },
     {
       "path": "python/visitor.py",
-      "sha256": "a90ed1991de636363335e0caebb84a79993b53553a3aa5e7fae58f0cd26b59d9"
+      "sha256": "460f6cafcacc0af166dd5194ba583711152f41cd7c59e34d30f2cae968ffb731"
     }
   ]
 }

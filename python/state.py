@@ -36,6 +36,10 @@ def load_state(path: Path) -> dict[str, Any] | None:
             raise ValueError("invalid idempotency key")
         if "allowance" in value and value["allowance"] != "chess":
             raise ValueError("invalid allowance")
+        if "keyId" in value and (not isinstance(value["keyId"], str) or not value["keyId"]):
+            raise ValueError("invalid key ID")
+        if "notSaved" in value and not isinstance(value["notSaved"], bool):
+            raise ValueError("invalid notSaved")
         if re.fullmatch(r"[a-f0-9]{64}", value["keyFingerprint"]) is None:
             raise ValueError("invalid key fingerprint")
         validate_action(value.get("body"))
@@ -72,6 +76,7 @@ def write_state(path: Path, value: dict[str, Any]) -> None:
 def state_lock(path: Path) -> Iterator[None]:
     """Serialize one local state file across Python and Node processes."""
     lock_path = Path(str(path) + ".lock")
+    owner = str(uuid4())
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -81,7 +86,12 @@ def state_lock(path: Path) -> Iterator[None]:
         raise ApiError(0, "STATE_LOCK_FAILED", f"Cannot lock {path}: {error}") from None
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump({"pid": os.getpid()}, handle)
+            json.dump({"pid": os.getpid(), "owner": owner}, handle)
         yield
     finally:
-        lock_path.unlink(missing_ok=True)
+        # Release only this operation's lock, never one that replaced it.
+        try:
+            if json.loads(lock_path.read_text(encoding="utf-8")).get("owner") == owner:
+                lock_path.unlink(missing_ok=True)
+        except (OSError, ValueError, AttributeError):
+            pass

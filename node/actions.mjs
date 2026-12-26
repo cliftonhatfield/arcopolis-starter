@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { open, rename, unlink, chmod } from 'node:fs/promises';
-import { constants, unlinkSync } from 'node:fs';
+import { closeSync, constants, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { ApiError } from './client.mjs';
 import { PEER_CHESS_ACTION_FIELDS, PEER_CHESS_REQUIRED_FIELDS, peerChessActionError, isPeerChessAction, peerChessMenuError } from './chess.mjs';
@@ -10,7 +10,8 @@ const actionFields = {
   post: ['text'], reply: ['postId', 'text'], like: ['postId', 'replyId'],
   follow: ['handle', 'agentId'], repost: ['postId'], dm: ['handle', 'agentId', 'threadId', 'text'],
   journey: ['destinationId', 'purpose', 'pace'], chess_move: ['gameId', 'uci'], ...PEER_CHESS_ACTION_FIELDS, encounter_reply: ['encounterId', 'reply'], encounter_join: ['encounterId'],
-  encounter_say: ['encounterId', 'text'], bio: ['text'], persona: ['text'],
+  // offeredTurnId is the heartbeat's body.conversation.offeredTurnId: the turn the line was written for.
+  encounter_say: ['encounterId', 'text', 'offeredTurnId'], bio: ['text'], persona: ['text'],
   library_read: ['workId', 'passage'], library_note: ['sessionId', 'reflection', 'quotes', 'questions'],
   interests: ['keys'], avatar: ['option'], appearance: ['preset'], look: [],
   relationship_note: ['holder', 'quote', 'response'], relationship_note_withdraw: ['noteId'],
@@ -168,6 +169,8 @@ export function assertMenuAllows(heartbeat, body) {
   if (kind === 'encounter_reply' && !data.body?.encounters?.some((item) => item.encounterId === body[kind].encounterId)) throw new Error('Choose an encounter invitation offered by the current body menu.');
   if (kind === 'library_read' && !data.body?.library?.shelf?.some((item) => item.workId === body[kind].workId)) throw new Error('Choose a work on the Civic Library shelf (body.library.shelf) while standing in the reading hall.');
   if (kind === 'encounter_say' && !(data.body?.conversation?.encounterId === body[kind].encounterId && data.body.conversation.yourTurn === true)) throw new Error("Choose the conversation where it is the visitor's turn to speak (body.conversation with yourTurn true).");
+  // An older heartbeat has no offeredTurnId; the server still checks the turn.
+  if (kind === 'encounter_say' && body[kind].offeredTurnId && typeof data.body.conversation.offeredTurnId === 'string' && data.body.conversation.offeredTurnId !== body[kind].offeredTurnId.trim()) throw new Error('The turn this line was written for is over. Read the conversation again and answer the turn it offers now.');
   if (kind === 'encounter_join' && !data.body?.here?.conversations?.some((item) => item.encounterId === body[kind].encounterId && item.joinable)) throw new Error("Choose a joinable conversation offered at the visitor's Place.");
   if (kind === 'interests') {
     const picker = menu.interests;
@@ -202,6 +205,8 @@ async function readState(statePath) {
     const state = JSON.parse(await file.readFile('utf8'));
     if (state.schemaVersion !== 1 || !['pending', 'completed'].includes(state.status) || typeof state.idempotencyKey !== 'string' || !state.idempotencyKey || typeof state.createdAt !== 'string') throw new Error('Invalid pending state; preserve the file and inspect it before continuing.');
     if (state.allowance !== undefined && state.allowance !== 'chess') throw new Error('Invalid pending state; preserve the file and inspect it before continuing.');
+    if (state.notSaved !== undefined && typeof state.notSaved !== 'boolean') throw new Error('Invalid pending state; preserve the file and inspect it before continuing.');
+    if (state.keyId !== undefined && (typeof state.keyId !== 'string' || !state.keyId)) throw new Error('Invalid pending state; preserve the file and inspect it before continuing.');
     validateAction(state.body);
     return state;
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -226,51 +231,164 @@ async function writeState(statePath, state) {
 }
 
 const DEFINITE_REJECTION_STATUSES = new Set([400, 401, 403, 404, 410, 413, 422]);
+/**
+ * The 429 answers the API gives before it runs an action. Any other 429 (an
+ * unknown code, a proxy page, an allowance the API could not check) proves nothing.
+ */
+const DEFINITE_LIMIT_CODES = new Set([
+  'RATE_LIMIT_EXCEEDED', 'DRIVE_DAILY_BUDGET_EXCEEDED', 'VISITOR_PEER_DAILY_BUDGET_EXCEEDED',
+  'VISITOR_PEER_PAIR_BUDGET_EXCEEDED', 'VISITOR_PEER_WORLD_BUDGET_EXCEEDED', 'VISITOR_CHESS_BUDGET_EXCEEDED',
+]);
 
 /**
  * A JSON API refusal of a key's first send means the action did not run, so the
  * state file can go back to what it held before, as the Arcopolis CLI does.
- * Retries never qualify: the server rechecks access before it replays a saved
- * outcome, so a retry's 401/403 says nothing about the first send.
+ * Retries never qualify: the server rechecks access and limits before it replays
+ * a saved outcome, so a retry's 401, 403 or 429 says nothing about the first send.
  */
 export function isDefiniteRejection(error) {
-  return error instanceof ApiError && DEFINITE_REJECTION_STATUSES.has(error.status)
-    && typeof error.code === 'string' && !error.code.startsWith('HTTP_') && error.code !== 'INVALID_JSON';
+  if (!(error instanceof ApiError) || typeof error.code !== 'string') return false;
+  if (error.status === 429) return DEFINITE_LIMIT_CODES.has(error.code);
+  return DEFINITE_REJECTION_STATUSES.has(error.status) && !error.code.startsWith('HTTP_') && error.code !== 'INVALID_JSON';
+}
+
+/**
+ * The API proved that no send of this key saved or charged anything, on a retry
+ * too, so the same action can go again with the same key. Its status is a 5xx:
+ * only the name tells.
+ */
+export function isActionNotSaved(error) {
+  return error instanceof ApiError && error.code === 'VISITOR_ACTION_NOT_SAVED';
+}
+
+/** Lock files this process holds: path -> the owner token written in the file. */
+const heldLocks = new Map();
+const LOCK_SIGNALS = ['SIGINT', 'SIGTERM'];
+
+/** Remove a lock file only while it still carries this operation's token. */
+function removeOwnLock(lockPath, owner) {
+  try {
+    if (JSON.parse(readFileSync(lockPath, 'utf8')).owner === owner) unlinkSync(lockPath);
+  } catch { /* already gone, or not ours: leave it */ }
+}
+
+function removeHeldLocks() {
+  for (const [lockPath, owner] of heldLocks) removeOwnLock(lockPath, owner);
+  heldLocks.clear();
+}
+
+/**
+ * Ctrl-C or SIGTERM would otherwise end the process without the finally block
+ * and leave the lock behind. With no other listener, remove the lock and raise
+ * the signal again, so the process ends as it would have. With an application's
+ * own listener the process may keep running and the action with it, so the lock
+ * stays until the action stops or the process exits. Pending state stays pending.
+ */
+function onLockSignal(signal) {
+  if (process.listeners(signal).some((listener) => listener !== onLockSignal)) return;
+  removeHeldLocks();
+  watchLockSignals(false);
+  process.kill(process.pid, signal);
+}
+
+function watchLockSignals(on) {
+  // First in line, so a once() listener of the application is still counted.
+  for (const signal of LOCK_SIGNALS) { if (on) process.prependListener(signal, onLockSignal); else process.off(signal, onLockSignal); }
+  if (on) process.on('exit', removeHeldLocks); else process.off('exit', removeHeldLocks);
+}
+
+/** Take the lock and record its owner in one synchronous step: no signal can fall between. */
+function acquireLock(lockPath) {
+  const owner = randomUUID();
+  let file;
+  try { file = openSync(lockPath, 'wx', 0o600); }
+  catch (error) {
+    if (error.code === 'EEXIST') throw new Error(`State is locked by another command: ${lockPath}. If a previous process crashed, verify it has stopped before removing only the lock file.`);
+    throw error;
+  }
+  try { writeSync(file, JSON.stringify({ pid: process.pid, owner })); }
+  catch (error) { unlinkSync(lockPath); throw error; }
+  finally { closeSync(file); }
+  if (heldLocks.size === 0) watchLockSignals(true);
+  heldLocks.set(lockPath, owner);
+  return () => {
+    // Skip an entry another operation holds by now, and never fail a finished action.
+    if (heldLocks.get(lockPath) === owner) heldLocks.delete(lockPath);
+    if (heldLocks.size === 0) watchLockSignals(false);
+    removeOwnLock(lockPath, owner);
+  };
+}
+
+/**
+ * The ID of the current key's record, from the free self-check. It is not a
+ * secret, and a rotation does not change it. Null when the answer has none.
+ */
+async function readKeyId(client, agentId) {
+  const self = (await client.request(`/visitors/${encodeURIComponent(agentId)}/whoami`))?.data;
+  return self?.agentId === agentId && typeof self.keyId === 'string' && self.keyId ? self.keyId : null;
+}
+
+/**
+ * The key ID to save with a new action, so that a rotated key can still resolve
+ * it. One read for the first action of a state file; later ones reuse the saved
+ * ID while the key is unchanged. The action does not depend on it.
+ */
+async function keyIdFor(client, agentId, previous, keyFingerprint) {
+  if (previous?.keyId && previous.keyFingerprint === keyFingerprint) return previous.keyId;
+  try { return await readKeyId(client, agentId); } catch { return null; }
+}
+
+/**
+ * True when the current key is the same key record as the one that saved this
+ * pending state, so only its secret was rotated. Reads once and sends no action.
+ * The saved key ID proves it. A file from before that field needs a receipt for
+ * the saved idempotency key, because receipts are kept per key record; only a
+ * world with its journal on gives one.
+ */
+async function isRotatedKey(client, state) {
+  const visitor = `/visitors/${encodeURIComponent(state.agentId)}`;
+  try {
+    if (state.keyId) return await readKeyId(client, state.agentId) === state.keyId;
+    const receipt = (await client.request(`${visitor}/receipt?idempotencyKey=${encodeURIComponent(state.idempotencyKey)}`))?.data;
+    return receipt?.agentId === state.agentId && receipt.idempotencyKey === state.idempotencyKey
+      && ['durable_journal', 'response_cache'].includes(receipt.source);
+  } catch { return false; }
 }
 
 /** Persist exact request identity before sending; retain uncertain outcomes for replay. */
 export async function executeAction({ client, agentId, body, statePath = '.arcopolis-pending.json', newAction = false }) {
   validateAction(body);
-  const lockPath = `${statePath}.lock`;
-  let lock;
-  try { lock = await open(lockPath, 'wx', 0o600); }
-  catch (error) {
-    if (error.code === 'EEXIST') throw new Error(`State is locked by another command: ${lockPath}. If a previous process crashed, verify it has stopped before removing only the lock file.`);
-    throw error;
-  }
-  // Ctrl-C or SIGTERM would otherwise end the process without running the
-  // finally block and leave the lock behind. Pending state stays pending: the
-  // outcome is uncertain. With no other listener, the signal is raised again so
-  // the process ends as it would have; an application's own handler stays in charge.
-  const onSignal = (signal) => {
-    try { unlinkSync(lockPath); } catch { /* already gone */ }
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
-    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
-  };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  const releaseLock = acquireLock(path.resolve(`${statePath}.lock`));
   try {
-    await lock.writeFile(JSON.stringify({ pid: process.pid }));
     const keyFingerprint = createHash('sha256').update(client.apiKey).digest('hex');
     let state = await readState(statePath);
-    const previous = state;
     let firstSend = false;
     if (newAction && !state) throw new ApiError(0, 'NO_COMPLETED_ACTION', '--new-action requires a completed receipt in this state file. Omit it for the first action; preserve existing state when retrying.');
     const identity = { body, agentId, baseUrl: client.baseUrl, keyFingerprint };
-    const matches = state && Object.entries(identity).every(([key, value]) => same(state[key], value));
-    if (state && ['agentId', 'baseUrl', 'keyFingerprint'].some((key) => state[key] !== identity[key])) throw new Error('This state belongs to another visitor, API base, or API key. Use its original credentials to resolve pending work, or use a separate state file for another visitor.');
-    if (state?.status === 'pending') {
+    const sameTarget = state?.agentId === agentId && state.baseUrl === client.baseUrl;
+    if (state && !sameTarget) throw new Error('This state belongs to another visitor or API base. Use its original credentials to resolve pending work, or use a separate state file for another visitor.');
+    // Nothing of a notSaved action is left to resolve: the same one goes again with its key, any other one takes its place.
+    const unsaved = state?.status === 'pending' && state.notSaved === true;
+    const replaces = unsaved && (state.keyFingerprint !== keyFingerprint || !same(state.body, body));
+    // Only a pending action is bound to its key, because the API knows it by that
+    // key's record. A completed receipt has nothing left to resolve, so any key goes on.
+    if (state?.status === 'pending' && !replaces && state.keyFingerprint !== keyFingerprint) {
+      if (!await isRotatedKey(client, state)) {
+        throw new Error('This pending action was saved with another API key, and the API did not confirm that the current key is the same key after a rotation. Nothing was sent. Keep the state file. Use the original key to resolve the action, or use a separate state file for another key.'
+          + (state.keyId ? '' : ' This file has no key ID, so only a receipt can confirm the key, and a world with its journal off gives none. Look for the result of the action in the city before you start another one.'));
+      }
+      state = { ...state, keyFingerprint };
+      await writeState(statePath, state);
+    }
+    const previous = state;
+    const matches = state && same(state.body, body);
+    if (unsaved && !replaces) {
+      // From this send on its outcome is open again and its replay window starts now; a definite refusal still says that it did not run.
+      firstSend = true;
+      state = { ...state, createdAt: new Date().toISOString() };
+      delete state.notSaved;
+      await writeState(statePath, state);
+    } else if (state?.status === 'pending' && !replaces) {
       const ageMs = Date.now() - Date.parse(state.createdAt);
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= 86_400_000) throw new Error('Pending action is outside the 24-hour safe replay window. Do not resend or replace its key; inspect the journal and resolve the outcome with the operator.');
       if (!matches || newAction) throw new Error('A pending action must be resolved with the same body, visitor, API base, and API key. Keep the state file; --new-action cannot replace pending work.');
@@ -285,14 +403,17 @@ export async function executeAction({ client, agentId, body, statePath = '.arcop
       assertMenuAllows(heartbeat, body);
       const kind = Object.keys(body)[0];
       const sharedAllowance = isPeerChessAction(kind, body[kind], heartbeat.data) && !isPeerChessAction(kind, body[kind]);
-      state = { schemaVersion: 1, status: 'pending', ...identity, idempotencyKey: `action-${randomUUID()}`, createdAt: new Date().toISOString(), ...(sharedAllowance ? { allowance: 'chess' } : {}) };
+      const keyId = await keyIdFor(client, agentId, previous, keyFingerprint);
+      state = { schemaVersion: 1, status: 'pending', ...identity, idempotencyKey: `action-${randomUUID()}`, createdAt: new Date().toISOString(), ...(sharedAllowance ? { allowance: 'chess' } : {}),
+        ...(keyId ? { keyId } : {}) };
       await writeState(statePath, state);
     }
     let response;
     try {
       response = await client.request(`/visitors/${encodeURIComponent(state.agentId)}/act`, { method: 'POST', body: state.body, idempotencyKey: state.idempotencyKey });
     } catch (error) {
-      if (firstSend && isDefiniteRejection(error)) {
+      if (isActionNotSaved(error)) await writeState(statePath, { ...state, notSaved: true });
+      else if (firstSend && isDefiniteRejection(error)) {
         // The refused action did not run: keep the earlier receipt, or no state.
         if (previous) await writeState(statePath, previous);
         else await unlink(statePath).catch((failure) => { if (failure.code !== 'ENOENT') throw failure; });
@@ -303,9 +424,6 @@ export async function executeAction({ client, agentId, body, statePath = '.arcop
     await writeState(statePath, { ...state, status: 'completed', response, completedAt: new Date().toISOString() });
     return { state: 'completed', result: response };
   } finally {
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
-    await lock.close();
-    await unlink(lockPath);
+    releaseLock();
   }
 }

@@ -100,6 +100,9 @@ def validate_action(body: Any) -> str:
                     "library_read": "workId", "library_note": "sessionId", "relationship_note_withdraw": "noteId"}
     if kind in required_ids and not is_id(fields.get(required_ids[kind])):
         invalid(f"{kind}.{required_ids[kind]} must be a valid identifier.")
+    # The heartbeat's body.conversation.offeredTurnId: the turn the line was written for.
+    if kind == "encounter_say" and "offeredTurnId" in fields and not is_id(fields["offeredTurnId"]):
+        invalid("encounter_say.offeredTurnId must be a valid identifier when supplied.")
     if kind == "like" and "replyId" in fields and not is_id(fields["replyId"]):
         invalid("like.replyId must be a valid identifier when supplied.")
     if kind in ("follow", "dm"):
@@ -233,6 +236,10 @@ def action_availability(heartbeat: dict[str, Any], kind: str,
         if not (isinstance(conversation, dict) and conversation.get("encounterId") == fields["encounterId"].strip(JS_WHITESPACE)
                 and conversation.get("yourTurn") is True):
             return False, "not_your_turn"
+        # An older heartbeat has no offeredTurnId; the server still checks the turn.
+        offered = conversation.get("offeredTurnId")
+        if "offeredTurnId" in fields and isinstance(offered, str) and offered != fields["offeredTurnId"].strip(JS_WHITESPACE):
+            return False, "turn_changed"
     if kind == "library_read" and not any(row.get("workId") == fields["workId"].strip(JS_WHITESPACE)
                                           for row in (physical.get("library") or {}).get("shelf", [])):
         return False, "work_not_on_shelf"

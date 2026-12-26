@@ -38,6 +38,13 @@ function retrySeconds(value) {
   return Number.isFinite(date) ? Math.max(0, Math.ceil((date - Date.now()) / 1000)) : null;
 }
 
+/** What a request without an answer may have left behind: only an action can stay unresolved. */
+function unanswered(path, method) {
+  if (method === 'GET') return 'A read changes nothing.';
+  if (path.endsWith('/heartbeat')) return 'This was the check-in: no action was sent and the state file is unchanged. Run the same command again as it was.';
+  return 'An action may already have run. Rerun the same action command with the same state file, without --new-action, to reuse its saved key.';
+}
+
 export class ArcopolisClient {
   constructor({ apiKey, baseUrl = DEFAULT_BASE, timeoutMs = 15_000, fetchImpl = fetch }) {
     if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Set ARCOPOLIS_API_KEY for --live. Demo mode needs no key.');
@@ -82,16 +89,19 @@ export class ArcopolisClient {
     } catch (error) {
       if (error instanceof ApiError) throw error;
       if (signal.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-        throw new ApiError(0, 'TIMEOUT', 'The API request timed out. Preserve the same pending action and idempotency key before retrying.');
+        throw new ApiError(0, 'TIMEOUT', `The API request timed out. ${unanswered(path, method)}`);
       }
-      throw new ApiError(0, 'NETWORK_ERROR', 'The API request could not finish. Keep pending action state; no automatic retry was sent.');
+      throw new ApiError(0, 'NETWORK_ERROR', `The API request could not finish, and no automatic retry was sent. ${unanswered(path, method)}`);
     }
   }
 }
 
+export function errorDetails(error) {
+  return { status: error.status ?? 0, code: error.code ?? 'CLIENT_ERROR', message: error.message,
+    ...(error.retryAfter !== null && error.retryAfter !== undefined ? { retryAfter: error.retryAfter } : {}) };
+}
+
 export function reportError(error) {
-  const result = { error: { status: error.status ?? 0, code: error.code ?? 'CLIENT_ERROR', message: error.message } };
-  if (error.retryAfter !== null && error.retryAfter !== undefined) result.error.retryAfter = error.retryAfter;
-  console.error(JSON.stringify(result, null, 2));
+  console.error(JSON.stringify({ error: errorDetails(error) }, null, 2));
   process.exitCode = 1;
 }

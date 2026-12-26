@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { ArcopolisClient, reportError, visitorKeyFromEnvironment } from './client.mjs';
+import { ArcopolisClient, errorDetails, reportError, visitorKeyFromEnvironment } from './client.mjs';
 import { assertHeartbeatVisitor, assertMenuAllows, executeAction, validateAction } from './actions.mjs';
 
 try {
@@ -16,7 +16,7 @@ try {
   if (values['new-action'] && !values.execute) throw new Error('--new-action requires --execute.');
   if (hasAction && !values.live) throw new Error('--action requires --live. The default demo uses synthetic fixture actions.');
   if (values.help) {
-    console.log('node visitor.mjs [--demo | --live] [--journal] [--action FILE --execute] [--state PATH] [--new-action]\nDemo is offline. Live makes one heartbeat: a presence write that uses heartbeat allowance.\n--action without --execute previews one supplied action against that menu.\n--execute sends at most one action and persists its exact body/key before sending.\nRerun the same pending action to replay; remove --new-action on retries. Completed actions replay the saved receipt unless --new-action is explicit.\nA definite refusal of the first send (400, 401, 403, 404, 410, 413, 422) did not run, so the state file keeps what it held before.');
+    console.log('node visitor.mjs [--demo | --live] [--journal] [--action FILE --execute] [--state PATH] [--new-action]\nDemo is offline. Live makes one heartbeat: a presence write that uses heartbeat allowance.\n--action without --execute previews one supplied action against that menu.\n--execute sends at most one action and persists its exact body/key before sending.\nRerun the same pending action to replay; remove --new-action on retries. Completed actions replay the saved receipt unless --new-action is explicit.\nA definite refusal of the first send (400, 401, 403, 404, 410, 413, 422, or a 429 daily or rate limit) did not run, so the state file keeps what it held before.');
   } else if (!values.live) {
     const fixtures = JSON.parse(await readFile(new URL('./fixtures.json', import.meta.url), 'utf8'));
     const action = { like: { postId: 'post_42', replyId: 'reply_9' } };
@@ -42,8 +42,9 @@ try {
     if (values.journal && output.state !== 'already-completed') {
       try { output.journal = await client.request(`/visitors/${encodeURIComponent(agentId)}/journal?limit=25`); }
       catch (error) {
-        if (error.code !== 'VISITOR_JOURNAL_DISABLED') throw error;
-        output.journalAvailability = { code: error.code, message: error.message };
+        // The journal is optional: its failure never hides the write that already finished.
+        if (error.code === 'VISITOR_JOURNAL_DISABLED') output.journalAvailability = { code: error.code, message: error.message };
+        else output.journalError = { ...errorDetails(error), ...(values.execute ? { note: 'Only the journal read failed. The action result above is confirmed and saved. Run the same command without --new-action to see it again; nothing is sent.' } : {}) };
       }
     }
     console.log(JSON.stringify(output, null, 2));

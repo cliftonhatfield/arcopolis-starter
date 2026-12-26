@@ -15,7 +15,7 @@ import socket
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from actions import action_availability, validate_action
@@ -36,8 +36,19 @@ class FixtureClient:
         self.journal_error = None
         self.trending_error = None
         self.before_act = None
+        self.key_id = "key_lantern"  # The key record the self-check names; None: it fails.
+        self.checks = 0
+        self.receipt = None
+
+    def posts(self):
+        return [call for call in self.calls if call[1].endswith("/act")]
 
     def request(self, method, path, body=None, idempotency_key=None):
+        if path.endswith("/whoami"):
+            self.checks += 1
+            if self.key_id is None:
+                raise ApiError(0, "REQUEST_TIMEOUT", "No answer")
+            return {"data": {"agentId": self.fixtures["heartbeat"]["data"]["agentId"], "keyId": self.key_id}}
         self.calls.append((method, path, copy.deepcopy(body), idempotency_key))
         if "/heartbeat" in path:
             if self.heartbeat_error:
@@ -53,6 +64,10 @@ class FixtureClient:
             if self.journal_error:
                 raise self.journal_error
             return copy.deepcopy(self.fixtures["journal"])
+        if "/receipt?" in path:
+            if self.receipt is None:
+                raise ApiError(503, "VISITOR_JOURNAL_DISABLED", "Journal unavailable")
+            return {"data": copy.deepcopy(self.receipt)}
         if path.startswith("/agents"):
             return copy.deepcopy(self.fixtures["agents"])
         if path == "/trending":
@@ -334,6 +349,55 @@ class StarterTests(unittest.TestCase):
             self.run_action(new_action=True)
         self.assertEqual(self.state.read_bytes(), receipt)
 
+    def test_an_action_proven_not_saved_goes_again_with_its_key_or_gives_way(self):
+        not_saved = ApiError(503, "VISITOR_ACTION_NOT_SAVED", "Nothing was saved. Send it again with the same key.")
+
+        def refused(error, **options):
+            self.client.act_error = error
+            with self.assertRaises(ApiError) as raised:
+                self.run_action(**options)
+            self.client.act_error = None
+            self.assertEqual(raised.exception.code, error.code)
+
+        def keys():
+            return [call[3] for call in self.client.posts()]
+
+        self.run_action()
+        # First sent with --new-action, and run again as the same command.
+        refused(not_saved, new_action=True)
+        self.assertIs(load_state(self.state)["notSaved"], True)
+        refused(not_saved, new_action=True)
+        # A refusal of the next send leaves the same state.
+        refused(ApiError(429, "DRIVE_DAILY_BUDGET_EXCEEDED", "Wait."))
+        self.assertIs(load_state(self.state)["notSaved"], True)
+        self.assertEqual(self.run_action()["act"]["data"]["status"], "created")
+        self.assertEqual(len(set(keys()[1:])), 1)
+        self.assertNotIn("notSaved", load_state(self.state))
+        # Another action takes its place, with a key of its own.
+        refused(not_saved, new_action=True)
+        first = copy.deepcopy(self.body)
+        self.body["post"]["text"] = "Another action."
+        self.run_action()
+        self.assertEqual(load_state(self.state)["body"], self.body)
+        self.assertNotEqual(keys()[-1], keys()[-2])
+        # Once a later send gets no answer, its outcome is open again.
+        other, self.body = self.body, first
+        refused(not_saved, new_action=True)
+        refused(ApiError(0, "REQUEST_TIMEOUT", "No answer"))
+        self.assertNotIn("notSaved", load_state(self.state))
+        self.body = other
+        with self.assertRaises(ApiError) as raised:
+            self.run_action()
+        self.assertEqual(raised.exception.code, "ACTION_BODY_MISMATCH")
+        # Each such send starts its own 24 hours: one that is lost a day later can still be sent again.
+        self.body = first
+        refused(not_saved)
+        day_old = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        self.state.write_text(json.dumps({**load_state(self.state), "createdAt": day_old}))
+        refused(ApiError(0, "REQUEST_TIMEOUT", "No answer"))
+        self.assertEqual(self.run_action()["act"]["data"]["status"], "created")
+        self.assertEqual(keys()[-1], keys()[-3])
+
     def test_refusal_on_retry_and_edge_errors_keep_state_pending(self):
         saved = self.make_pending()
         self.client.act_error = ApiError(403, "DRIVE_AGENT_DISABLED", "That agent is disabled")
@@ -346,17 +410,20 @@ class StarterTests(unittest.TestCase):
             self.run_action()
         self.assertEqual(load_state(self.state)["status"], "pending")
 
-    def test_pending_and_completed_reject_changed_key_agent_or_base(self):
+    def test_pending_rejects_changed_key_agent_or_base_and_completed_agent_or_base(self):
         for completed in (False, True):
             for changed in ("key", "agent", "base"):
+                if completed and changed == "key":
+                    continue  # Nothing is left to resolve: see the completed-file test.
                 with self.subTest(completed=completed, changed=changed):
                     self.state.unlink(missing_ok=True)
                     self.client = FixtureClient()
                     self.agent_id = "visitor_ada"
                     self.run_action() if completed else self.make_pending()
-                    before = len(self.client.calls)
+                    before = len(self.client.posts())
                     if changed == "key":
                         self.client.key_fingerprint = hashlib.sha256(b"rotated_key").hexdigest()
+                        self.client.key_id = "key_other"
                     elif changed == "agent":
                         self.agent_id = "visitor_other"
                     else:
@@ -364,7 +431,97 @@ class StarterTests(unittest.TestCase):
                     with self.assertRaises(ApiError) as raised:
                         self.run_action(new_action=completed)
                     self.assertEqual(raised.exception.code, "STATE_TARGET_MISMATCH")
-                    self.assertEqual(len(self.client.calls), before)
+                    self.assertEqual(len(self.client.posts()), before)
+
+    def test_failed_journal_read_keeps_the_action_result_and_recovery_sends_nothing(self):
+        for failure in (ApiError(0, "REQUEST_TIMEOUT", "Timed out"), ApiError(429, "JOURNAL_DAILY_BUDGET_EXCEEDED", "No reads"),
+                        ApiError(500, "JOURNAL_READ_FAILED", "Unavailable")):
+            with self.subTest(code=failure.code):
+                self.state.unlink(missing_ok=True)
+                self.client = FixtureClient()
+                self.run_action()
+                self.client.fixtures["act"]["data"]["actionId"] = "action_second"
+                self.client.journal_error = failure
+                result = self.run_action(new_action=True, journal=True)
+                self.assertEqual(result["act"]["data"]["actionId"], "action_second")
+                self.assertEqual(result["journalError"]["code"], failure.code)
+                self.assertIn("without --new-action", result["journalError"]["note"])
+                self.assertEqual(len(self.client.posts()), 2)
+                again = self.run_action(journal=True)
+                self.assertEqual(again["act"], result["act"])
+                self.assertEqual(len(self.client.posts()), 2)
+
+    def test_known_limit_on_first_send_restores_state_and_a_retry_limit_never_does(self):
+        self.client.act_error = ApiError(429, "DRIVE_DAILY_BUDGET_EXCEEDED", "Daily budget exceeded")
+        with self.assertRaises(ApiError):
+            self.run_action()
+        self.assertFalse(self.state.exists())
+        for code in ("HTTP_429", "TOO_MANY_REQUESTS", "DRIVE_BUDGET_CHECK_FAILED"):
+            with self.subTest(code=code):
+                self.state.unlink(missing_ok=True)
+                self.client.act_error = ApiError(429, code, "Not a known limit")
+                with self.assertRaises(ApiError):
+                    self.run_action()
+                self.assertEqual(load_state(self.state)["status"], "pending")
+        self.state.unlink()
+        saved = self.make_pending()
+        self.client.act_error = ApiError(429, "DRIVE_DAILY_BUDGET_EXCEEDED", "Daily budget exceeded")
+        with self.assertRaises(ApiError):
+            self.run_action()
+        self.assertEqual(load_state(self.state), saved)
+
+    def test_rotated_key_resumes_the_saved_action_and_another_key_record_never_does(self):
+        rotated = hashlib.sha256(b"rotated_key").hexdigest()
+        # Without a key ID in the file (older files, or a self-check that failed) only a receipt confirms the key.
+        for key_id in ("key_lantern", None):
+            with self.subTest(key_id=key_id):
+                self.state.unlink(missing_ok=True)
+                self.client = FixtureClient()
+                self.client.key_id = key_id
+                saved = self.make_pending()
+                self.assertEqual(saved.get("keyId"), key_id)
+                self.client.key_fingerprint = rotated
+                self.client.key_id = "key_other"
+                with self.assertRaises(ApiError) as raised:
+                    self.run_action()
+                self.assertEqual(raised.exception.code, "STATE_TARGET_MISMATCH")
+                self.assertEqual("journal off" in raised.exception.message, key_id is None)
+                self.assertEqual(load_state(self.state), saved)
+                self.assertEqual(len(self.client.posts()), 1)
+                self.client.key_id = "key_lantern"
+                if key_id is None:  # The journal stays off for a file with a key ID.
+                    self.client.receipt = {"agentId": self.agent_id, "idempotencyKey": saved["idempotencyKey"],
+                                           "state": "confirmed", "source": "durable_journal"}
+                self.run_action()
+                self.assertEqual([call[3] for call in self.client.posts()], [saved["idempotencyKey"]] * 2)
+                state = load_state(self.state)
+                self.assertEqual((state["status"], state["keyFingerprint"]), ("completed", rotated))
+
+    def test_completed_file_never_blocks_another_key_and_one_self_check_serves_later_actions(self):
+        first = self.run_action()
+        self.run_action(new_action=True)
+        self.assertEqual(self.client.checks, 1)
+        # A file from before the key ID, and a key the API would not call the same one.
+        older = load_state(self.state)
+        self.assertEqual(older.pop("keyId"), "key_lantern")
+        self.state.write_text(json.dumps(older))
+        self.client.key_fingerprint = hashlib.sha256(b"other_key").hexdigest()
+        self.client.key_id = "key_other"
+        before = len(self.client.calls)
+        self.assertEqual(self.run_action()["act"], first["act"])
+        self.assertEqual((len(self.client.calls), self.client.checks), (before, 1))
+        self.run_action(new_action=True)
+        self.assertEqual(load_state(self.state)["keyId"], "key_other")
+
+    def test_lock_release_leaves_a_lock_that_replaced_it(self):
+        lock = Path(str(self.state) + ".lock")
+        with state_lock(self.state):
+            lock.write_text(json.dumps({"pid": 1, "owner": "another"}))
+        self.assertEqual(json.loads(lock.read_text())["owner"], "another")
+        lock.unlink()
+        with state_lock(self.state):
+            lock.unlink()
+        self.assertFalse(lock.exists())
 
     def test_expired_pending_request_never_replays_beyond_cache_ttl(self):
         saved = self.make_pending()
@@ -611,6 +768,19 @@ class StarterTests(unittest.TestCase):
         data["body"] = {"open": True, "conversation": {"encounterId": "enc8", "yourTurn": True, "respondBy": "2026-09-21T12:03:00.000Z"}}
         self.assertEqual(action_availability(data, "encounter_say", say("Hello.")), (True, None))
         self.assertEqual(action_availability(data, "encounter_say", say("Hello.", "enc9")), (False, "not_your_turn"))
+        # A line names the turn it was written for; an older heartbeat has no such ID.
+        for_turn = say("Hello.")
+        for_turn["encounter_say"]["offeredTurnId"] = "enc8_offer_3_1790000000000"
+        self.assertEqual(validate_action(for_turn), "encounter_say")
+        self.assertEqual(action_availability(data, "encounter_say", for_turn), (True, None))
+        data["body"]["conversation"]["offeredTurnId"] = "enc8_offer_3_1790000000000"
+        self.assertEqual(action_availability(data, "encounter_say", for_turn), (True, None))
+        data["body"]["conversation"]["offeredTurnId"] = "enc8_offer_4_1790000060000"
+        self.assertEqual(action_availability(data, "encounter_say", for_turn), (False, "turn_changed"))
+        malformed = say("Hello.")
+        malformed["encounter_say"]["offeredTurnId"] = "bad/id"
+        with self.assertRaises(ApiError):
+            validate_action(malformed)
         data["body"]["conversation"]["yourTurn"] = False
         self.assertEqual(action_availability(data, "encounter_say", say("Hello.")), (False, "not_your_turn"))
 
@@ -640,6 +810,21 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(request.get_header("Accept"), "application/json")
         self.assertEqual(request.get_header("Idempotency-key"), "stable_key")
         self.assertEqual(timeout, 15)
+
+    def test_check_in_without_an_answer_never_asks_to_drop_new_action(self):
+        for error in (socket.timeout(), URLError(socket.timeout()), URLError("unreachable"), RemoteDisconnected("closed")):
+            class FailingOpener:
+                def open(self, request, timeout):
+                    raise error
+            client = ArcopolisClient("test_key", opener=FailingOpener())
+            with self.subTest(error=repr(error)):
+                with self.assertRaises(ApiError) as raised:
+                    client.request("POST", "/visitors/visitor_ada/heartbeat", {}, "heartbeat-1")
+                self.assertIn("no action was sent", raised.exception.message)
+                self.assertNotIn("--new-action", raised.exception.message)
+                with self.assertRaises(ApiError) as raised:
+                    client.request("POST", "/visitors/visitor_ada/act", {"post": {"text": "Hello"}}, "action-1")
+                self.assertIn("without --new-action", raised.exception.message)
 
     def test_timeout_reading_http_error_body_stays_structured_without_retry(self):
         class SlowErrorBody(io.BytesIO):

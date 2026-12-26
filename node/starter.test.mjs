@@ -21,7 +21,16 @@ async function stateFile(t) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   return path.join(directory, 'pending.json');
 }
-function fakeClient(request) { return { apiKey: 'agnts_fake_test_key', baseUrl: DEFAULT_BASE, request }; }
+/** `request` gets every route but the self-check, which names this client's key record (null: it fails). */
+function fakeClient(request, keyId = 'key_lantern') {
+  const client = { apiKey: 'agnts_fake_test_key', baseUrl: DEFAULT_BASE, checks: 0, request: async (route, init) => {
+    if (!route.endsWith('/whoami')) return request(route, init);
+    client.checks++;
+    if (!keyId) throw new ApiError(0, 'TIMEOUT', 'No answer');
+    return { data: { agentId, keyId } };
+  } };
+  return client;
+}
 
 test('mixed chess retains its observed allowance and exact request through an uncertain retry', options, async (t) => {
   const statePath = await stateFile(t);
@@ -184,6 +193,15 @@ test('encounter_say speaks one line only on the visitor\'s own turn', options, (
   assert.doesNotThrow(() => assertMenuAllows(heartbeat, say('Hello.')));
   const message = "Choose the conversation where it is the visitor's turn to speak (body.conversation with yourTurn true).";
   assert.throws(() => assertMenuAllows(heartbeat, say('Hello.', 'enc9')), { message });
+  // A line names the turn it was written for; an older heartbeat has no such ID.
+  const forTurn = { encounter_say: { ...say('Hello.').encounter_say, offeredTurnId: 'enc8_offer_3_1790000000000' } };
+  assert.equal(validateAction(forTurn), 'encounter_say');
+  assert.throws(() => validateAction({ encounter_say: { ...forTurn.encounter_say, offeredTurnId: 'bad/id' } }), { message: 'encounter_say.offeredTurnId is not a valid ID.' });
+  assert.doesNotThrow(() => assertMenuAllows(heartbeat, forTurn));
+  heartbeat.data.body.conversation.offeredTurnId = forTurn.encounter_say.offeredTurnId;
+  assert.doesNotThrow(() => assertMenuAllows(heartbeat, forTurn));
+  heartbeat.data.body.conversation.offeredTurnId = 'enc8_offer_4_1790000060000';
+  assert.throws(() => assertMenuAllows(heartbeat, forTurn), /written for is over/);
   heartbeat.data.body.conversation.yourTurn = false;
   assert.throws(() => assertMenuAllows(heartbeat, say('Hello.')), { message });
 });
@@ -381,18 +399,20 @@ test('uncertain action persists first, reuses exact key/body, and completed reru
 
 test('pending errors refuse replacement body, visitor, base, credential, or --new-action', options, async (t) => {
   const statePath = await stateFile(t);
-  let calls = 0;
-  const client = fakeClient(async (route) => {
-    calls++;
+  const calls = [];
+  const request = async (route) => {
+    calls.push(route);
     if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
     throw new ApiError(409, 'VISITOR_ACTION_OUTCOME_UNRESOLVED', 'Read the journal; keep the same key.');
-  });
+  };
+  const client = fakeClient(request);
+  const another = { ...fakeClient(request, 'key_other'), apiKey: 'different' };
   const input = { client, agentId, body: action, statePath };
   await assert.rejects(executeAction(input));
-  for (const override of [{ body: { post: { text: 'changed' } } }, { agentId: 'visitor_other' }, { newAction: true }, { client: { ...client, baseUrl: 'https://another.example/v1' } }, { client: { ...client, apiKey: 'different' } }]) {
+  for (const override of [{ body: { post: { text: 'changed' } } }, { agentId: 'visitor_other' }, { newAction: true }, { client: { ...client, baseUrl: 'https://another.example/v1' } }, { client: another }]) {
     await assert.rejects(executeAction({ ...input, ...override }));
   }
-  assert.equal(calls, 2);
+  assert.deepEqual(calls.map((route) => route.split('/').at(-1)), ['heartbeat', 'act']);
   assert.equal(JSON.parse(await readFile(statePath, 'utf8')).status, 'pending');
 });
 
@@ -407,7 +427,7 @@ test('closed menu prevents the act POST and does not create pending state', opti
   assert.equal(calls, 1);
 });
 
-test('budget refusal and malformed success keep pending state; confirmed blocked result completes', options, async (t) => {
+test('a first-send budget refusal clears state, malformed success keeps it pending, confirmed blocked result completes', options, async (t) => {
   const statePath = await stateFile(t);
   let response = new ApiError(429, 'DRIVE_DAILY_BUDGET_EXCEEDED', 'Wait until midnight UTC.');
   const client = fakeClient(async (route) => {
@@ -417,11 +437,67 @@ test('budget refusal and malformed success keep pending state; confirmed blocked
   });
   const input = { client, agentId, body: action, statePath };
   await assert.rejects(executeAction(input), (error) => error.code === 'DRIVE_DAILY_BUDGET_EXCEEDED');
+  await assert.rejects(access(statePath), { code: 'ENOENT' });
   response = { data: { ...fixtures.act.data, agentId: 'visitor_other' } };
   await assert.rejects(executeAction(input), (error) => error.code === 'INVALID_ACTION_RESPONSE');
   assert.equal(JSON.parse(await readFile(statePath, 'utf8')).status, 'pending');
   response = { data: { ...fixtures.act.data, status: 'blocked' } };
   assert.equal((await executeAction(input)).state, 'completed');
+});
+
+test('an action proven not saved goes again with its key, or gives way to another one', options, async (t) => {
+  const statePath = await stateFile(t);
+  const keys = [];
+  let response;
+  const client = fakeClient(async (route, init) => {
+    if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
+    keys.push(init.idempotencyKey);
+    if (response instanceof Error) throw response;
+    return clone(response);
+  });
+  const input = { client, agentId, body: action, statePath };
+  const saved = async () => JSON.parse(await readFile(statePath, 'utf8'));
+  const notSaved = new ApiError(503, 'VISITOR_ACTION_NOT_SAVED', 'Nothing was saved. Send it again with the same key.');
+  const isNotSaved = (error) => error.code === 'VISITOR_ACTION_NOT_SAVED';
+  // First sent with --new-action, and run again as the same command.
+  response = fixtures.act;
+  await executeAction(input);
+  response = notSaved;
+  await assert.rejects(executeAction({ ...input, newAction: true }), isNotSaved);
+  assert.equal((await saved()).notSaved, true);
+  await assert.rejects(executeAction({ ...input, newAction: true }), isNotSaved);
+  // A refusal of the next send leaves the same state.
+  response = new ApiError(429, 'DRIVE_DAILY_BUDGET_EXCEEDED', 'Wait.');
+  await assert.rejects(executeAction(input), (error) => error.code === 'DRIVE_DAILY_BUDGET_EXCEEDED');
+  assert.equal((await saved()).notSaved, true);
+  response = fixtures.act;
+  assert.equal((await executeAction(input)).state, 'completed');
+  assert.equal(new Set(keys.slice(1)).size, 1);
+  assert.equal((await saved()).notSaved, undefined);
+  // Another action takes its place, with a key of its own.
+  response = notSaved;
+  await assert.rejects(executeAction({ ...input, newAction: true }), isNotSaved);
+  const other = { post: { text: 'Another action.' } };
+  response = { data: { ...fixtures.act.data, action: 'post' } };
+  assert.equal((await executeAction({ ...input, body: other })).state, 'completed');
+  assert.deepEqual((await saved()).body, other);
+  assert.notEqual(keys.at(-1), keys.at(-2));
+  // Once a later send gets no answer, its outcome is open again.
+  response = notSaved;
+  await assert.rejects(executeAction({ ...input, newAction: true }), isNotSaved);
+  response = new ApiError(0, 'TIMEOUT', 'uncertain');
+  await assert.rejects(executeAction(input), (error) => error.code === 'TIMEOUT');
+  assert.equal((await saved()).notSaved, undefined);
+  await assert.rejects(executeAction({ ...input, body: other }), /must be resolved with the same body/);
+  // Each such send starts its own 24 hours: one that is lost a day later can still be sent again.
+  response = notSaved;
+  await assert.rejects(executeAction(input), isNotSaved);
+  await writeFile(statePath, JSON.stringify({ ...await saved(), createdAt: new Date(Date.now() - 90_000_000).toISOString() }));
+  response = new ApiError(0, 'TIMEOUT', 'uncertain');
+  await assert.rejects(executeAction(input), (error) => error.code === 'TIMEOUT');
+  response = fixtures.act;
+  assert.equal((await executeAction(input)).state, 'completed');
+  assert.equal(keys.at(-1), keys.at(-3));
 });
 
 test('the state lock refuses concurrent commands before a second request', options, async (t) => {
@@ -603,6 +679,7 @@ test('Ctrl-C during a send removes the lock and keeps the pending state', option
     const fixtures = JSON.parse(await readFile(new URL('./fixtures.json', ${JSON.stringify(actions)}), 'utf8'));
     const client = { apiKey: 'agnts_fake_test_key', baseUrl: 'https://api.arcopolis.ai/v1', request: async (route) => {
       if (route.endsWith('/heartbeat')) return fixtures.heartbeat;
+      if (route.endsWith('/whoami')) return { data: {} };
       console.log('sending');
       return new Promise(() => setInterval(() => {}, 1000));
     } };
@@ -618,4 +695,199 @@ test('Ctrl-C during a send removes the lock and keeps the pending state', option
   assert.equal(await exited, 'SIGINT');
   await assert.rejects(access(`${statePath}.lock`), { code: 'ENOENT' });
   assert.equal(JSON.parse(await readFile(statePath, 'utf8')).status, 'pending');
+});
+
+test('an unknown 429 on the first send, or a known limit on a retry, keeps state pending', options, async (t) => {
+  for (const code of ['HTTP_429', 'TOO_MANY_REQUESTS', 'DRIVE_BUDGET_CHECK_FAILED']) {
+    const statePath = await stateFile(t);
+    let failure = new ApiError(429, code, 'Not a known limit.');
+    const client = fakeClient(async (route) => {
+      if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
+      throw failure;
+    });
+    const input = { client, agentId, body: action, statePath };
+    await assert.rejects(executeAction(input), (error) => error.code === code);
+    const first = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.equal(first.status, 'pending');
+    failure = new ApiError(429, 'DRIVE_DAILY_BUDGET_EXCEEDED', 'Wait until midnight UTC.');
+    await assert.rejects(executeAction(input), (error) => error.code === 'DRIVE_DAILY_BUDGET_EXCEEDED');
+    assert.deepEqual(JSON.parse(await readFile(statePath, 'utf8')), first);
+  }
+});
+
+test('a failed journal read keeps the action result visible, and recovery sends nothing', { timeout: 20_000 }, async (t) => {
+  for (const [failure, code] of [
+    ["const error = new Error('late'); error.name = 'TimeoutError'; throw error;", 'TIMEOUT'],
+    ["return new Response(JSON.stringify({ error: { code: 'JOURNAL_DAILY_BUDGET_EXCEEDED', message: 'No reads left' } }), { status: 429 });", 'JOURNAL_DAILY_BUDGET_EXCEEDED'],
+    ["return new Response(JSON.stringify({ error: { code: 'JOURNAL_READ_FAILED', message: 'Unavailable' } }), { status: 500 });", 'JOURNAL_READ_FAILED'],
+  ]) {
+    const statePath = await stateFile(t);
+    const actionPath = path.join(path.dirname(statePath), 'action.json');
+    await writeFile(actionPath, JSON.stringify(action));
+    const seed = fakeClient(async (route) => clone(route.endsWith('/heartbeat') ? fixtures.heartbeat : fixtures.act));
+    await executeAction({ client: seed, agentId, body: action, statePath });
+    const second = { data: { ...fixtures.act.data, actionId: 'action_second' } };
+    const preload = `globalThis.fetch = async (url) => {
+      if (url.includes('/journal')) { ${failure} }
+      if (url.endsWith('/act')) process.stderr.write('SENT_ACTION ');
+      return new Response(JSON.stringify(url.endsWith('/heartbeat') ? ${JSON.stringify(fixtures.heartbeat)} : ${JSON.stringify(second)}), { status: 200 });
+    };`;
+    const args = ['--live', '--action', actionPath, '--execute', '--state', statePath, '--journal'];
+    const sent = runVisitorCli([...args, '--new-action'], preload);
+    assert.equal(sent.status, 0, sent.stderr);
+    const output = JSON.parse(sent.stdout);
+    assert.equal(output.result.data.actionId, 'action_second');
+    assert.equal(output.journalError.code, code);
+    assert.match(output.journalError.note, /without --new-action/);
+    assert.equal(sent.stderr.split('SENT_ACTION').length - 1, 1);
+    const again = runVisitorCli(args, preload);
+    assert.equal(again.status, 0, again.stderr);
+    assert.deepEqual(JSON.parse(again.stdout).result, second);
+    assert.equal(again.stderr.includes('SENT_ACTION'), false);
+  }
+});
+
+test('a rotated key resumes the saved action, and another key record never does', options, async (t) => {
+  // Without a key ID in the file (older files, or a self-check that failed) only a receipt confirms the key.
+  for (const keyId of ['key_lantern', null]) {
+    const statePath = await stateFile(t);
+    const requests = [];
+    let journal = false;
+    let fail = true;
+    const request = async (route, init = {}) => {
+      requests.push({ route, ...init });
+      if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
+      if (route.includes('/receipt?')) {
+        if (!journal) throw new ApiError(503, 'VISITOR_JOURNAL_DISABLED', 'The journal is off in this world.');
+        const idempotencyKey = new URLSearchParams(route.split('?')[1]).get('idempotencyKey');
+        return { data: { agentId, idempotencyKey, state: 'confirmed', source: 'durable_journal' } };
+      }
+      if (fail) throw new ApiError(0, 'TIMEOUT', 'uncertain');
+      return clone(fixtures.act);
+    };
+    const input = { client: fakeClient(request, keyId), agentId, body: action, statePath };
+    await assert.rejects(executeAction(input), (error) => error.code === 'TIMEOUT');
+    const saved = await readFile(statePath, 'utf8');
+    assert.equal(JSON.parse(saved).keyId, keyId ?? undefined);
+    fail = false;
+    const withKey = (record) => ({ ...input, client: { ...fakeClient(request, record), apiKey: 'agnts_fake_rotated_key' } });
+    await assert.rejects(executeAction(withKey('key_other')), keyId ? /did not confirm/ : /world with its journal off/);
+    assert.equal(await readFile(statePath, 'utf8'), saved);
+    // The journal stays off for a file with a key ID.
+    journal = !keyId;
+    assert.equal((await executeAction(withKey('key_lantern'))).state, 'completed');
+    const sends = requests.filter(({ route }) => route.endsWith('/act')).map(({ idempotencyKey }) => idempotencyKey);
+    assert.deepEqual(sends, [JSON.parse(saved).idempotencyKey, JSON.parse(saved).idempotencyKey]);
+    assert.equal(requests.filter(({ route }) => route.endsWith('/heartbeat')).length, 1);
+    assert.equal((await executeAction(withKey('key_lantern'))).state, 'already-completed');
+  }
+});
+
+test('a completed file never blocks another key, and one self-check serves later actions', options, async (t) => {
+  const statePath = await stateFile(t);
+  const routes = [];
+  const request = async (route) => {
+    routes.push(route.split('/').at(-1));
+    return clone(route.endsWith('/heartbeat') ? fixtures.heartbeat : fixtures.act);
+  };
+  const input = { client: fakeClient(request), agentId, body: action, statePath };
+  await executeAction(input);
+  await executeAction({ ...input, newAction: true });
+  assert.equal(input.client.checks, 1);
+  // A file from before the key ID, and a key the API would not call the same one.
+  const { keyId, ...older } = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.equal(keyId, 'key_lantern');
+  await writeFile(statePath, JSON.stringify(older));
+  const other = { ...fakeClient(request, 'key_other'), apiKey: 'agnts_fake_other_key' };
+  assert.equal((await executeAction({ ...input, client: other })).state, 'already-completed');
+  assert.deepEqual(routes, ['heartbeat', 'act', 'heartbeat', 'act']);
+  assert.equal((await executeAction({ ...input, client: other, newAction: true })).state, 'completed');
+  assert.deepEqual(routes.slice(4), ['heartbeat', 'act']);
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).keyId, 'key_other');
+});
+
+test('a check-in without an answer says that no action was sent and never asks to drop --new-action', options, async (t) => {
+  const statePath = await stateFile(t);
+  await executeAction({ client: fakeClient(async (route) => clone(route.endsWith('/heartbeat') ? fixtures.heartbeat : fixtures.act)), agentId, body: action, statePath });
+  const saved = await readFile(statePath, 'utf8');
+  const late = () => Object.assign(new Error('late'), { name: 'TimeoutError' });
+  for (const [failure, code] of [[late, 'TIMEOUT'], [() => new Error('connection reset'), 'NETWORK_ERROR']]) {
+    const failing = (suffix) => new ArcopolisClient({ apiKey: 'agnts_fake_test_key', fetchImpl: async (url) => {
+      if (url.endsWith(suffix)) throw failure();
+      return envelope(url.endsWith('/heartbeat') ? fixtures.heartbeat : fixtures.act);
+    } });
+    await assert.rejects(executeAction({ client: failing('/heartbeat'), agentId, body: action, statePath, newAction: true }),
+      (error) => error.code === code && /no action was sent/.test(error.message) && !error.message.includes('--new-action'));
+    assert.equal(await readFile(statePath, 'utf8'), saved);
+    await assert.rejects(executeAction({ client: failing('/act'), agentId, body: action, statePath: `${statePath}.${code}` }),
+      (error) => error.code === code && /without --new-action/.test(error.message));
+  }
+});
+
+test('a signal the application handles keeps the lock while the action still runs', options, async (t) => {
+  for (const barrier of ['/heartbeat', '/act']) {
+    const statePath = await stateFile(t);
+    let announce;
+    let finish;
+    const reached = new Promise((resolve) => { announce = resolve; });
+    const held = new Promise((resolve) => { finish = resolve; });
+    const keys = [];
+    const client = fakeClient(async (route, init) => {
+      if (route.endsWith('/act')) keys.push(init.idempotencyKey);
+      if (route.endsWith(barrier)) { announce(); await held; }
+      return clone(route.endsWith('/heartbeat') ? fixtures.heartbeat : fixtures.act);
+    });
+    const input = { client, agentId, body: action, statePath };
+    const listenersBefore = process.listeners('SIGINT').length;
+    let handled = 0;
+    const onSignal = () => { handled++; };
+    process.once('SIGINT', onSignal);
+    try {
+      const first = executeAction(input);
+      await reached;
+      process.emit('SIGINT', 'SIGINT');
+      assert.equal(handled, 1);
+      await assert.rejects(executeAction({ ...input, body: { post: { text: 'A second action.' } } }), /locked/);
+      finish();
+      assert.equal((await first).state, 'completed');
+    } finally { process.off('SIGINT', onSignal); }
+    assert.equal(keys.length, 1);
+    assert.equal(JSON.parse(await readFile(statePath, 'utf8')).idempotencyKey, keys[0]);
+    await assert.rejects(access(`${statePath}.lock`), { code: 'ENOENT' });
+    assert.equal(process.listeners('SIGINT').length, listenersBefore);
+  }
+});
+
+test('a finished action leaves a lock that replaced its own, and ignores a missing one', options, async (t) => {
+  for (const replacement of [JSON.stringify({ pid: 1, owner: 'another' }), null]) {
+    const statePath = await stateFile(t);
+    const client = fakeClient(async (route) => {
+      if (route.endsWith('/heartbeat')) return clone(fixtures.heartbeat);
+      if (replacement) await writeFile(`${statePath}.lock`, replacement); else await rm(`${statePath}.lock`);
+      return clone(fixtures.act);
+    });
+    assert.equal((await executeAction({ client, agentId, body: action, statePath })).state, 'completed');
+    if (replacement) assert.equal(await readFile(`${statePath}.lock`, 'utf8'), replacement);
+    else await assert.rejects(access(`${statePath}.lock`), { code: 'ENOENT' });
+  }
+});
+
+test('an application handler that exits the process releases the lock', options, async (t) => {
+  const statePath = await stateFile(t);
+  const actions = new URL('./actions.mjs', import.meta.url).href;
+  const script = `
+    import { executeAction } from ${JSON.stringify(actions)};
+    process.on('SIGTERM', () => process.exit(7));
+    const client = { apiKey: 'agnts_fake_test_key', baseUrl: 'https://api.arcopolis.ai/v1', request: async () => {
+      console.log('checking');
+      return new Promise(() => setInterval(() => {}, 1000));
+    } };
+    await executeAction({ client, agentId: 'visitor_ada', body: ${JSON.stringify(action)}, statePath: ${JSON.stringify(statePath)} });
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+  await new Promise((resolve) => child.stdout.once('data', resolve));
+  child.kill('SIGTERM');
+  assert.equal(await exited, 7);
+  await assert.rejects(access(`${statePath}.lock`), { code: 'ENOENT' });
 });

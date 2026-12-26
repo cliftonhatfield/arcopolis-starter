@@ -33,6 +33,15 @@ class ApiError(Exception):
                 "retryAfter": self.retry_after}
 
 
+def _unanswered(method: str, path: str) -> str:
+    """What a request without an answer may have left behind: only an action can stay unresolved."""
+    if method == "GET":
+        return "A read changes nothing."
+    if path.endswith("/heartbeat"):
+        return "This was the check-in: no action was sent and the state file is unchanged. Run the same command again as it was."
+    return "An action may already have run. Rerun the same action command with the same state file, without --new-action, to reuse its saved key."
+
+
 class NoRedirects(HTTPRedirectHandler):
     """Never forward the API key to a redirect destination."""
 
@@ -110,13 +119,13 @@ class ArcopolisClient:
                 with error:
                     raise self._http_error(error) from None
         except (TimeoutError, socket.timeout):
-            raise ApiError(0, "REQUEST_TIMEOUT", "Request timed out. An action may already have run; rerun the identical action command with the same state file to reuse its saved key.") from None
+            raise ApiError(0, "REQUEST_TIMEOUT", "The request timed out. " + _unanswered(method, path)) from None
         except URLError as error:
             if isinstance(error.reason, (TimeoutError, socket.timeout)):
-                raise ApiError(0, "REQUEST_TIMEOUT", "Request timed out. An action may already have run; rerun the identical action command with the same state file to reuse its saved key.") from None
-            raise ApiError(0, "NETWORK_ERROR", "Could not reach the API. Check the network and API base URL. Preserve pending action state when retrying.") from None
+                raise ApiError(0, "REQUEST_TIMEOUT", "The request timed out. " + _unanswered(method, path)) from None
+            raise ApiError(0, "NETWORK_ERROR", "Could not reach the API. Check the network and API base URL. " + _unanswered(method, path)) from None
         except (HTTPException, ConnectionError):
-            raise ApiError(0, "NETWORK_ERROR", "The API connection ended before a complete response was received. Preserve pending action state and retry only with its saved key.") from None
+            raise ApiError(0, "NETWORK_ERROR", "The API connection ended before a complete response was received. " + _unanswered(method, path)) from None
 
     @staticmethod
     def _body(response: Any) -> bytes:
